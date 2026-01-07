@@ -160,6 +160,105 @@ src/
 ### 6. Duplicate Fragment Names
 ✅ Throws error if different fragments have same name
 
+### 7. **Local Fragments Problem (CRITICAL)** ⚠️
+
+**The Problem:**
+
+When a source file contains BOTH an operation AND fragment in the same `gql` template:
+
+```typescript
+export const STORE_SELECTOR = gql`
+  query StoreSelectorRetailerServices {
+    availableRetailerServices {
+      ...RetailerServicesData
+    }
+  }
+
+  fragment RetailerServicesData on RetailerServices {
+    pickupDistance
+    services
+  }
+`
+```
+
+This creates ONE `DocumentNode` with TWO definitions. The fragment resolver sees `RetailerServicesData` as **LOCAL** to the query (same document).
+
+But after our splitting, they become separate files:
+- `StoreSelectorRetailerServices.ts` (query)
+- `RetailerServicesData.ts` (fragment)
+
+**The Issue:**
+
+Without handling this:
+- Query tries to use `...RetailerServicesData`
+- Fragment is not in `externalFragments` (was marked as local)
+- Validator error: **"Unknown fragment 'RetailerServicesData'"**
+
+**The Solution (index.ts lines ~367-453):**
+
+1. **Identify local fragments** (`findLocalFragments`):
+   - Find all fragments in the same source file
+   - Exclude the current definition being processed
+
+2. **Convert to LoadedFragments** (`createLoadedFragments`):
+   - Treat them as external fragments (level 0, isExternal: true)
+   - Makes them available during code generation
+
+3. **Generate fragment imports** (`createLocalFragmentImports`):
+   - Create import declarations pointing to the split fragment files
+   - Import path: `./RetailerServicesData.ts`
+
+4. **Merge fragment data**:
+   ```typescript
+   const allExternalFragments = [
+     ...source.externalFragments,  // From other files
+     ...localFragmentNodes,         // From same file
+   ];
+
+   const allFragmentImports = [
+     ...updatedFragmentImports,     // Imports from other files
+     ...localFragmentImports,       // Imports from same-file fragments
+   ];
+   ```
+
+**Why This Works:**
+
+When the operation is generated, it has:
+- Fragment node in `externalFragments` → No validation error
+- Import declaration in `fragmentImports` → Generates correct import statement
+
+**Code Location:**
+
+If this causes issues or needs modification, look at:
+- `index.ts` lines 367-453 (local fragment handling)
+- Helper functions: `findLocalFragments`, `createLoadedFragments`, `createLocalFragmentImports`
+
+**Reversion Strategy:**
+
+To revert this feature (if it causes problems):
+1. Remove the three helper functions (lines ~166-254)
+2. In the main loop, remove local fragment handling:
+   - Delete `findLocalFragments` call
+   - Delete `createLoadedFragments` call
+   - Delete `createLocalFragmentImports` call
+   - Use `source.externalFragments` directly (don't merge with local)
+   - Use `updatedFragmentImports` directly (don't merge with local)
+3. Accept that same-file operations+fragments won't work (user must split them)
+
+**Alternative Approach:**
+
+Could detect this pattern and throw an error instead:
+```typescript
+if (definitions.length > 1 && hasOperationAndFragment(definitions)) {
+  throw new Error(
+    `Source file ${source.location} contains both operations and fragments. ` +
+    `Please split them into separate files.`
+  );
+}
+```
+
+This would be simpler but less flexible for users migrating from other tools.
+
 ## Configuration
 
 ### Default Values

@@ -144,5 +144,220 @@ describe('per-operation-file preset', () => {
       expect(result[0].filename).toBe('/src/queries/codegen/GetUser.ts');
     });
   });
+
+  describe('Types Import Optimization', () => {
+    const schemaWithEnums = parse(/* GraphQL */ `
+      type Query {
+        user(id: ID!): User!
+        users: [User!]!
+      }
+
+      type User {
+        id: ID!
+        name: String!
+        role: Role!
+        status: UserStatus!
+      }
+
+      enum Role {
+        ADMIN
+        USER
+      }
+
+      enum UserStatus {
+        ACTIVE
+        INACTIVE
+      }
+    `);
+    const schemaNodeWithEnums = buildASTSchema(schemaWithEnums);
+
+    it('should NOT add types import to fragment with only scalars', () => {
+      const result = preset.buildGeneratesSection({
+        baseOutputDir: './src/',
+        config: {},
+        presetConfig: {
+          baseTypesPath: 'types.ts',
+        },
+        schemaAst: schemaNodeWithEnums,
+        schema: schemaWithEnums,
+        documents: [
+          {
+            location: '/src/fragments/user.ts',
+            document: parse(/* GraphQL */ `
+              fragment UserBasic on User {
+                id
+                name
+              }
+            `),
+          },
+        ],
+        plugins: [{ 'typescript-operations': {} }],
+        pluginMap: { 'typescript-operations': {} as any },
+      });
+
+      expect(result).toHaveLength(1);
+      expect(result[0].filename).toBe('/src/fragments/__generated__/UserBasic.ts');
+
+      // Should NOT have types import (no enums used)
+      const addPlugins = result[0].plugins.filter(p => 'add' in p);
+      expect(addPlugins).toHaveLength(0);
+    });
+
+    it('should add types import to fragment with enum fields', () => {
+      const result = preset.buildGeneratesSection({
+        baseOutputDir: './src/',
+        config: {},
+        presetConfig: {
+          baseTypesPath: 'types.ts',
+        },
+        schemaAst: schemaNodeWithEnums,
+        schema: schemaWithEnums,
+        documents: [
+          {
+            location: '/src/fragments/user.ts',
+            document: parse(/* GraphQL */ `
+              fragment UserFull on User {
+                id
+                name
+                role
+              }
+            `),
+          },
+        ],
+        plugins: [{ 'typescript-operations': {} }],
+        pluginMap: { 'typescript-operations': {} as any },
+      });
+
+      expect(result).toHaveLength(1);
+      expect(result[0].filename).toBe('/src/fragments/__generated__/UserFull.ts');
+
+      // Should have types import (uses Role enum)
+      const addPlugins = result[0].plugins.filter(p => 'add' in p);
+      expect(addPlugins.length).toBeGreaterThan(0);
+      expect(addPlugins[0]).toEqual({
+        add: { content: expect.stringContaining('import * as Types from') },
+      });
+    });
+
+    it('should NOT add types import to operation with only scalars', () => {
+      const result = preset.buildGeneratesSection({
+        baseOutputDir: './src/',
+        config: {},
+        presetConfig: {
+          baseTypesPath: 'types.ts',
+        },
+        schemaAst: schemaNodeWithEnums,
+        schema: schemaWithEnums,
+        documents: [
+          {
+            location: '/src/queries/user.ts',
+            document: parse(/* GraphQL */ `
+              query GetUserBasic {
+                users {
+                  id
+                  name
+                }
+              }
+            `),
+          },
+        ],
+        plugins: [{ 'typescript-operations': {} }],
+        pluginMap: { 'typescript-operations': {} as any },
+      });
+
+      expect(result).toHaveLength(1);
+
+      // Should NOT have types import
+      const addPlugins = result[0].plugins.filter(p => 'add' in p);
+      expect(addPlugins).toHaveLength(0);
+    });
+
+    it('should add types import to operation with enum fields', () => {
+      const result = preset.buildGeneratesSection({
+        baseOutputDir: './src/',
+        config: {},
+        presetConfig: {
+          baseTypesPath: 'types.ts',
+        },
+        schemaAst: schemaNodeWithEnums,
+        schema: schemaWithEnums,
+        documents: [
+          {
+            location: '/src/queries/user.ts',
+            document: parse(/* GraphQL */ `
+              query GetUserFull {
+                users {
+                  id
+                  name
+                  role
+                  status
+                }
+              }
+            `),
+          },
+        ],
+        plugins: [{ 'typescript-operations': {} }],
+        pluginMap: { 'typescript-operations': {} as any },
+      });
+
+      expect(result).toHaveLength(1);
+
+      // Should have types import (uses Role and UserStatus enums)
+      const addPlugins = result[0].plugins.filter(p => 'add' in p);
+      expect(addPlugins.length).toBeGreaterThan(0);
+      expect(addPlugins[0]).toEqual({
+        add: { content: expect.stringContaining('import * as Types from') },
+      });
+    });
+
+    it('should only add types import to operations that need it (mixed file)', () => {
+      const result = preset.buildGeneratesSection({
+        baseOutputDir: './src/',
+        config: {},
+        presetConfig: {
+          baseTypesPath: 'types.ts',
+        },
+        schemaAst: schemaNodeWithEnums,
+        schema: schemaWithEnums,
+        documents: [
+          {
+            location: '/src/queries/user.ts',
+            document: parse(/* GraphQL */ `
+              query SimpleQuery {
+                users {
+                  id
+                  name
+                }
+              }
+
+              query ComplexQuery {
+                users {
+                  id
+                  role
+                }
+              }
+            `),
+          },
+        ],
+        plugins: [{ 'typescript-operations': {} }],
+        pluginMap: { 'typescript-operations': {} as any },
+      });
+
+      expect(result).toHaveLength(2);
+
+      // SimpleQuery should NOT have types import
+      const simpleQuery = 'find' in result && result.find(r => r.filename.includes('SimpleQuery'));
+      const simpleAddPlugins = simpleQuery.plugins.filter(p => 'add' in p);
+      expect(simpleAddPlugins).toHaveLength(0);
+
+      // ComplexQuery SHOULD have types import
+      const complexQuery = 'find' in result && result.find(r => r.filename.includes('ComplexQuery'));
+      const complexAddPlugins = complexQuery.plugins.filter(p => 'add' in p);
+      expect(complexAddPlugins.length).toBeGreaterThan(0);
+      expect(complexAddPlugins[0]).toEqual({
+        add: { content: expect.stringContaining('import * as Types from') },
+      });
+    });
+  });
 });
 
