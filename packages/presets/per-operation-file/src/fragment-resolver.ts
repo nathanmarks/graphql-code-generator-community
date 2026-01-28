@@ -247,6 +247,6 @@ export default function buildFragmentResolver<T>(
     };
   }
 
-  return resolveFragments;
+  return { resolveFragments, fragmentRegistry };
 }
 

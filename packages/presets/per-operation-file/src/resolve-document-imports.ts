@@ -61,8 +61,8 @@ export function resolveDocumentImports<T>(
   schemaObject: GraphQLSchema,
   importResolverOptions: DocumentImportResolverOptions,
   dedupeFragments = false,
-): Array<ResolveDocumentImportResult> {
-  const resolveFragments = buildFragmentResolver(
+): { results: ResolveDocumentImportResult[]; fragmentRegistry: any } {
+  const { resolveFragments, fragmentRegistry } = buildFragmentResolver(
     importResolverOptions,
     presetOptions,
     schemaObject,
@@ -71,7 +71,7 @@ export function resolveDocumentImports<T>(
   const { baseOutputDir, documents } = presetOptions;
   const { schemaTypesSource, baseDir, typesImport } = importResolverOptions;
 
-  return documents.map(documentFile => {
+  const results = documents.map(documentFile => {
     try {
       // NOTE: We pass a placeholder filename here since we'll generate proper filenames per-operation later
       // The important part is that fragment resolution will use the correct paths from the registry
@@ -106,7 +106,7 @@ export function resolveDocumentImports<T>(
 
       return {
         filename: placeholderFilePath,
-        documents: [documentFile],
+        documents: [documentFile] as [Source],
         importStatements,
         fragmentImports,
         externalFragments,
@@ -119,5 +119,7 @@ export function resolveDocumentImports<T>(
       );
     }
   });
+
+  return { results, fragmentRegistry };
 }
 

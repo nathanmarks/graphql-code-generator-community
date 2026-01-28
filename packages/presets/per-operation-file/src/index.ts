@@ -13,6 +13,7 @@ import {
 import type { Source } from '@graphql-tools/utils';
 import { resolveDocumentImports } from './resolve-document-imports.js';
 import { generateOperationFilePath } from './utils.js';
+import { generatePersistedDocuments, PersistedDocumentsConfig } from './persisted-documents.js';
 
 export type PerOperationFileConfig = {
   /**
@@ -145,6 +146,35 @@ export type PerOperationFileConfig = {
    * ```
    */
   importTypesNamespace?: string;
+
+  /**
+   * @description Optional, enables generation of a persisted-documents.json file
+   * that maps operation hashes to their full query bodies (with __typename added).
+   * Compatible with Apollo Client's persisted queries.
+   *
+   * @exampleMarkdown
+   * ```ts filename="codegen.ts"
+   *  import type { CodegenConfig } from '@graphql-codegen/cli';
+   *
+   *  const config: CodegenConfig = {
+   *    // ...
+   *    generates: {
+   *      'path/to/file.ts': {
+   *        preset: 'per-operation-file',
+   *        plugins: ['typescript-operations'],
+   *        presetConfig: {
+   *          baseTypesPath: 'types.ts',
+   *          persistedDocuments: {
+   *            output: 'build/persisted-documents.json'
+   *          }
+   *        },
+   *      },
+   *    },
+   *  };
+   *  export default config;
+   * ```
+   */
+  persistedDocuments?: PersistedDocumentsConfig;
 };
 
 /**
@@ -165,23 +195,19 @@ function extractDefinitions(document: DocumentNode): Array<{ name: string; defin
 }
 
 /**
- * Finds "local" fragments - fragments defined in the same source file as the current definition.
- * These are initially local but become external after we split the file per-operation.
- *
- * Example:
- * Source file has: query MyQuery { ...MyFragment } + fragment MyFragment { ... }
- * After split: MyQuery.ts needs to import from MyFragment.ts
+ * Collects all fragment names directly referenced by a definition via FragmentSpread nodes.
+ * This only gets DIRECT references - not transitive dependencies.
  */
-function findLocalFragments(
-  allDefinitions: Array<{ name: string; definition: OperationDefinitionNode | FragmentDefinitionNode }>,
-  currentDefinitionName: string,
-): FragmentDefinitionNode[] {
-  return allDefinitions
-    .filter(d =>
-      d.definition.kind === Kind.FRAGMENT_DEFINITION &&
-      d.name !== currentDefinitionName
-    )
-    .map(d => d.definition as FragmentDefinitionNode);
+function getDirectlyReferencedFragments(definition: OperationDefinitionNode | FragmentDefinitionNode): Set<string> {
+  const referencedFragments = new Set<string>();
+
+  visit(definition, {
+    FragmentSpread: (node) => {
+      referencedFragments.add(node.name.value);
+    },
+  });
+
+  return referencedFragments;
 }
 
 /**
@@ -199,13 +225,76 @@ function createLoadedFragments(fragments: FragmentDefinitionNode[]): LoadedFragm
 }
 
 /**
+ * Analyzes fragment dependencies for a definition.
+ *
+ * Returns two sets:
+ * 1. `allNeeded` - ALL fragments needed (including transitive) - for externalFragments
+ * 2. `directlyNeeded` - Only DIRECT dependencies - for fragmentImports
+ *
+ * Why the distinction?
+ * - `externalFragments` must include all transitive deps so the plugin can resolve types
+ * - `fragmentImports` should only include direct deps; transitive deps are imported by intermediate files
+ *
+ * Example: Query → FragA → FragB
+ * - Query's externalFragments: [FragA, FragB] (plugin needs both)
+ * - Query's fragmentImports: [FragA] (only direct; FragA.ts imports FragB)
+ *
+ * @param definition - The operation/fragment definition to analyze
+ * @param externalFragments - All external fragments available (from other files)
+ * @param localFragmentMap - Map of local fragment names to their definitions
+ */
+function analyzeFragmentDependencies(
+  definition: OperationDefinitionNode | FragmentDefinitionNode,
+  externalFragments: LoadedFragment<{ level: number }>[],
+  localFragmentMap: Map<string, FragmentDefinitionNode>,
+): { allNeeded: Set<string>; directlyNeeded: Set<string> } {
+  const allNeeded = new Set<string>();
+
+  // Build a map for quick lookup of external fragment nodes
+  const externalFragmentMap = new Map<string, FragmentDefinitionNode>();
+  for (const frag of externalFragments) {
+    externalFragmentMap.set(frag.name, frag.node);
+  }
+
+  function collectTransitive(fragmentNames: Set<string>) {
+    for (const name of fragmentNames) {
+      if (allNeeded.has(name)) continue;
+
+      // Check if this fragment exists (either local or external)
+      const localDef = localFragmentMap.get(name);
+      const externalDef = externalFragmentMap.get(name);
+      const fragmentDef = localDef || externalDef;
+
+      if (fragmentDef) {
+        allNeeded.add(name);
+        // Get transitive dependencies
+        const transitiveDeps = getDirectlyReferencedFragments(fragmentDef);
+        collectTransitive(transitiveDeps);
+      }
+    }
+  }
+
+  // Get direct references from the definition
+  const directlyNeeded = getDirectlyReferencedFragments(definition);
+
+  // Collect all transitive dependencies (includes direct ones)
+  collectTransitive(directlyNeeded);
+
+  return { allNeeded, directlyNeeded };
+}
+
+/**
  * Creates fragment import declarations for local fragments.
  * After splitting, these fragments will be in separate files, so we need to generate imports.
  *
  * Example: query references RetailerServicesData → import from './RetailerServicesData.ts'
+ *
+ * NOTE: We use the fragment registry to get the proper import identifiers (with correct naming/suffix)
+ * instead of hardcoding them, since naming depends on config (dedupeOperationSuffix, etc.)
  */
 function createLocalFragmentImports(
   localFragments: FragmentDefinitionNode[],
+  fragmentRegistry: any,
   sourceLocation: string,
   currentFilename: string,
   folder: string,
@@ -226,8 +315,11 @@ function createLocalFragmentImports(
       extension,
     );
 
-    // Generate import identifiers: both the document (for runtime) and type (for TypeScript)
-    const identifiers: FragmentImport[] = [
+    // Get the proper import identifiers from the fragment registry
+    // (calculated by fragment-resolver using BaseVisitor with correct naming conventions)
+    const registryEntry = fragmentRegistry[frag.name.value];
+    const identifiers: FragmentImport[] = registryEntry?.imports || [
+      // Fallback if not in registry (shouldn't happen, but be safe)
       {
         name: `${frag.name.value}FragmentDoc`,
         kind: 'document',
@@ -265,7 +357,8 @@ function createLocalFragmentImports(
  * We ONLY need the Types import when generated code actually references the Types namespace:
  *
  * ✅ NEEDS IMPORT:
- * - Operations (query/mutation/subscription) - generate `Types.Exact<{...}>` for Variables type
+ * - Operations (query/mutation/subscription) - ALWAYS generate `Types.Exact<{...}>` for Variables type
+ *   (even operations without variables: `Types.Exact<{ [key: string]: never; }>`)
  * - Enums - generate `role: Types.Role`
  * - Custom scalars (unless mapped to primitives) - generate `date: Types.DateTime`
  * - Input types - used in variables as `Types.MyInput`
@@ -286,8 +379,11 @@ function needsSchemaTypesImport(document: DocumentNode, schema: GraphQLSchema, c
 
   /**
    * STEP 1: Check for operations (queries/mutations/subscriptions)
-   * All operations generate a Variables type that uses Types.Exact, even without variables:
+   * ALL operations generate a Variables type that uses Types.Exact, even without variables:
    * `export type MyQueryVariables = Types.Exact<{ [key: string]: never; }>;`
+   *
+   * This is true for typescript-operations plugin regardless of whether the operation
+   * has any variable definitions or not.
    */
   let hasOperation = false;
   const referencedTypeNames = new Set<string>();
@@ -305,6 +401,7 @@ function needsSchemaTypesImport(document: DocumentNode, schema: GraphQLSchema, c
     },
   });
 
+  // All operations need Types import for Variables type
   if (hasOperation) {
     return true;
   }
@@ -378,10 +475,19 @@ function needsSchemaTypesImport(document: DocumentNode, schema: GraphQLSchema, c
    * STEP 4: Check field return types
    * Use TypeInfo to properly resolve field types through the schema.
    * This catches cases like: user { role } where 'role' returns an enum.
+   *
+   * IMPORTANT: Only check the FIRST definition (the actual operation/fragment being generated).
+   * Don't check external fragments - those will have their own imports.
    */
+  // Create a document with ONLY the first definition for type checking
+  const singleDefOnly: DocumentNode = {
+    kind: Kind.DOCUMENT,
+    definitions: [document.definitions[0]],
+  };
+
   const typeInfo = new TypeInfo(schema);
 
-  visit(document, visitWithTypeInfo(typeInfo, {
+  visit(singleDefOnly, visitWithTypeInfo(typeInfo, {
     Field: () => {
       const fieldType = typeInfo.getType();
       if (checkType(fieldType)) {
@@ -455,7 +561,7 @@ export const preset: Types.OutputPreset<PerOperationFileConfig> = {
      * This uses our adapted fragment-resolver that generates paths based on fragment NAMES
      * (not source file names), enabling proper imports after splitting.
      */
-    const sources = resolveDocumentImports(
+    const { results: sources, fragmentRegistry } = resolveDocumentImports(
       options,
       schemaObject,
       {
@@ -500,9 +606,11 @@ export const preset: Types.OutputPreset<PerOperationFileConfig> = {
           definitions: [definition],
         };
 
+        // Note: Initially create source with just the single definition
+        // We'll update it later to include external fragments
         const singleDefSource: Source = {
           rawSDL: source.documents[0].rawSDL, // Contains all original SDL (not filtered)
-          document: singleDefDocument,         // But AST only has this one definition
+          document: singleDefDocument,         // Initially just this one definition
           location: source.documents[0].location,
         };
 
@@ -516,29 +624,88 @@ export const preset: Types.OutputPreset<PerOperationFileConfig> = {
          * resolver marked MyFrag as "local" (same document).
          *
          * Solution: Treat local fragments as external after splitting.
+         * Only include fragments that are actually referenced by this definition.
          */
-        const localFragments = findLocalFragments(definitions, name);
-        const localFragmentNodes = createLoadedFragments(localFragments);
 
-        // Combine external fragments (from other files) + local fragments (same source file)
+        // Build a map of local fragment names -> definitions for lookup
+        const localFragmentMap = new Map<string, FragmentDefinitionNode>();
+        for (const d of definitions) {
+          if (d.definition.kind === Kind.FRAGMENT_DEFINITION && d.name !== name) {
+            localFragmentMap.set(d.name, d.definition as FragmentDefinitionNode);
+          }
+        }
+
+        /**
+         * ANALYZE FRAGMENT DEPENDENCIES
+         *
+         * We need two different sets of fragments:
+         * 1. allNeeded - ALL transitive deps for externalFragments (plugin needs these for type resolution)
+         * 2. directlyNeeded - Only DIRECT deps for fragmentImports (transitive deps handled by intermediate files)
+         *
+         * Example: Query → FragA → FragB
+         * - externalFragments: [FragA, FragB] (plugin needs both for types)
+         * - fragmentImports: [FragA] (only direct; FragA.ts already imports FragB)
+         */
+        const { allNeeded, directlyNeeded } = analyzeFragmentDependencies(
+          definition,
+          source.externalFragments,
+          localFragmentMap,
+        );
+
+        // Filter local fragments to only those in the transitive dependency set
+        // (for externalFragments - plugin needs all of them)
+        const allLocalFragments = Array.from(localFragmentMap.entries())
+          .filter(([fragName]) => allNeeded.has(fragName))
+          .map(([, fragDef]) => fragDef);
+        const localFragmentNodes = createLoadedFragments(allLocalFragments);
+
+        // Filter external fragments to only those actually needed by this definition
+        const filteredExternalFragments = source.externalFragments.filter(
+          frag => allNeeded.has(frag.name)
+        );
+
+        // Combine filtered external fragments + local fragments (all transitive deps)
         const allExternalFragments = [
-          ...source.externalFragments,
+          ...filteredExternalFragments,
           ...localFragmentNodes,
         ];
 
         /**
          * UPDATE FRAGMENT IMPORTS
          *
-         * 1. External fragments: Update outputPath to this operation's file
-         * 2. Local fragments: Generate new imports pointing to their split files
+         * Only import DIRECT dependencies, not transitive ones.
+         * Transitive dependencies are imported by the intermediate fragment files.
+         *
+         * 1. External fragments: Filter to only DIRECTLY needed ones, update outputPath
+         * 2. Local fragments: Generate imports only for DIRECTLY referenced fragments
          */
-        const updatedFragmentImports = source.fragmentImports.map(fragmentImport => ({
-          ...fragmentImport,
-          outputPath: filename,
-        }));
+        const updatedFragmentImports = source.fragmentImports
+          // Filter to only include imports for fragments DIRECTLY referenced
+          .filter(fragmentImport => {
+            // Check if any of the import's identifiers are for directly needed fragments
+            return fragmentImport.importSource.identifiers.some(id => {
+              // Check if this identifier's name matches a directly needed fragment
+              for (const neededName of directlyNeeded) {
+                if (id.name === neededName || id.name.startsWith(neededName)) {
+                  return true;
+                }
+              }
+              return false;
+            });
+          })
+          .map(fragmentImport => ({
+            ...fragmentImport,
+            outputPath: filename,
+          }));
+
+        // Only create imports for DIRECTLY referenced local fragments
+        const directlyNeededLocalFragments = Array.from(localFragmentMap.entries())
+          .filter(([fragName]) => directlyNeeded.has(fragName))
+          .map(([, fragDef]) => fragDef);
 
         const localFragmentImports = createLocalFragmentImports(
-          localFragments,
+          directlyNeededLocalFragments,
+          fragmentRegistry,
           source.documents[0].location,
           filename,
           folder,
@@ -567,8 +734,11 @@ export const preset: Types.OutputPreset<PerOperationFileConfig> = {
          * - Operations (all operations generate Variables type using Types.Exact)
          *
          * We DON'T import for just object type references (e.g., fragment on User)
+         *
+         * Note: We check against a document WITH external fragments for type detection,
+         * but we DON'T pass this to the plugin (that would create duplicate definitions).
          */
-        const singleDefDocumentWithFragments = {
+        const singleDefDocumentWithFragments: DocumentNode = {
           ...singleDefDocument,
           definitions: [
             ...singleDefDocument.definitions,
@@ -639,6 +809,46 @@ export const preset: Types.OutputPreset<PerOperationFileConfig> = {
               : options.config.skipDocumentsValidation,
         });
       }
+    }
+
+    /**
+     * PERSISTED DOCUMENTS GENERATION
+     *
+     * If persistedDocuments is configured, generate a JSON file mapping
+     * operation hashes to their full query bodies (with __typename added).
+     * This happens in a single pass - no second document scan required.
+     */
+    const { persistedDocuments: persistedDocumentsConfig } = options.presetConfig;
+
+    if (persistedDocumentsConfig?.output) {
+      // Collect all source documents for persisted document generation
+      const allDocuments = options.documents;
+
+      // Generate the persisted documents map
+      const persistedDocsMap = generatePersistedDocuments(allDocuments);
+
+      // Add artifact for the persisted documents JSON file
+      artifacts.push({
+        ...options,
+        filename: join(options.baseOutputDir, persistedDocumentsConfig.output),
+        plugins: [
+          {
+            [`persisted-documents`]: {},
+          },
+        ],
+        pluginMap: {
+          [`persisted-documents`]: {
+            plugin: () => ({
+              content: JSON.stringify(persistedDocsMap, null, 2),
+            }),
+          },
+        },
+        schema: options.schema,
+        schemaAst: schemaObject,
+        config: {},
+        documents: allDocuments,
+        skipDocumentsValidation: true,
+      });
     }
 
     return artifacts;

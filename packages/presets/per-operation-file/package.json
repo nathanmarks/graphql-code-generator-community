@@ -1,6 +1,6 @@
 {
   "name": "@nmarks/graphql-codegen-per-operation-file-preset",
-  "version": "1.0.6",
+  "version": "1.0.11",
   "type": "module",
   "description": "GraphQL Code Generator preset for generating one file per operation/fragment",
   "repository": {
